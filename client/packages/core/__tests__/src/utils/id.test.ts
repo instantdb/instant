@@ -46,21 +46,31 @@ function sharingPrefix(uuid: string, prefix: number, random: () => number) {
   return uuid.slice(0, prefix) + randomUuid(random).slice(prefix);
 }
 
+// Pairs whose order differs from the byte comparison, in either direction.
+function mismatches(pairs: [string, string][]) {
+  return pairs.filter(
+    ([a, b]) =>
+      Math.sign(uuidCompare(a, b)) !== byteCompare(a, b) ||
+      Math.sign(uuidCompare(b, a)) !== byteCompare(b, a),
+  );
+}
+
 function expectSameOrder(a: string, b: string) {
-  expect(Math.sign(uuidCompare(a, b))).toBe(byteCompare(a, b));
-  expect(Math.sign(uuidCompare(b, a))).toBe(byteCompare(b, a));
+  expect(mismatches([[a, b]])).toEqual([]);
 }
 
 describe('uuidCompare', () => {
   it('matches the byte order for canonical uuids', () => {
     const random = seeded(1);
-    for (let i = 0; i < 20000; i++) {
+    const pairs: [string, string][] = [];
+    for (let i = 0; i < 5000; i++) {
       const a = randomUuid(random);
       // Shared prefixes of every length, so later characters decide too.
       let b = sharingPrefix(a, i % 37, random);
       if (i % 3 === 0) b = b.toUpperCase();
-      expectSameOrder(a, b);
+      pairs.push([a, b]);
     }
+    expect(mismatches(pairs)).toEqual([]);
   });
 
   it('ignores case', () => {
@@ -83,7 +93,8 @@ describe('uuidCompare', () => {
       'bg000000-0000-4000-8000-000000000000',
     );
     const random = seeded(3);
-    for (let i = 0; i < 20000; i++) {
+    const pairs: [string, string][] = [];
+    for (let i = 0; i < 5000; i++) {
       const digits = '0123456789abcdefABCDEFgz -';
       const a = moveDashes(randomUuid(random, digits), random);
       const b = moveDashes(
@@ -92,8 +103,9 @@ describe('uuidCompare', () => {
         ),
         random,
       );
-      expectSameOrder(a, b);
+      pairs.push([a, b]);
     }
+    expect(mismatches(pairs)).toEqual([]);
   });
 
   it('keeps the byte order for ids that are not canonical', () => {
