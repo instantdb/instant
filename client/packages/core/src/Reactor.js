@@ -286,6 +286,11 @@ export default class Reactor {
   _log;
   _pendingTxCleanupTimeout;
   _pendingMutationCleanupThreshold;
+  /** Hashes re-added by refresh-timeout recovery whose next result must be
+   * checked for unknown attrs (the failed refresh never delivered them). */
+  _recoveryQueryHashes = new Set();
+  /** True while one attrs-refetch restart is outstanding per recovery drop. */
+  _recoveryAttrsRestartPending = false;
   _inFlightMutationEventIds = new Set();
   /** @type FrameworkClient | null */
   _frameworkClient = null;
@@ -643,6 +648,7 @@ export default class Reactor {
     switch (msg.op) {
       case 'init-ok': {
         this._setStatus(STATUS.AUTHENTICATED);
+        this._recoveryAttrsRestartPending = false;
         this._reconnectTimeoutMs = 0;
         this._setAppStatus(msg['app-status']?.status ?? 'active');
         this._setAttrs(msg.attrs);
@@ -668,10 +674,46 @@ export default class Reactor {
         if (!this._hasQueryListeners() && !this.querySubs.currentValue[hash]) {
           break;
         }
+        // Attrs-bearing recovery response (preferred): apply server attrs
+        // before decoding. Current server sends none here, so this is inert
+        // until it does; the unknown-attr guard below covers today.
+        if (Array.isArray(msg.attrs) && msg.attrs.length) {
+          this._setAttrs(msg.attrs);
+        }
         const pageInfo = result?.[0]?.data?.['page-info'];
         const aggregate = result?.[0]?.data?.['aggregate'];
         const triples = extractTriples(result);
         const attrsStore = this.ensureAttrs();
+        // Guard: a recovery resend dropped by a timed-out refresh is decoded
+        // with attrs that may predate a field added meanwhile. The timed-out
+        // refresh (the only path that pushes updated attrs on refresh-ok)
+        // never delivered them, and createTripleIndexes would silently skip
+        // unknown-attr triples, caching/delivering an incomplete result as
+        // success. Detect a skip on recovery results only, drop the result,
+        // and restart the socket once: fresh init-ok carries current attrs
+        // and _flushPendingMessages re-adds live subs (no mutation replay;
+        // pending mutations are only re-sent if never sent, by design).
+        if (this._recoveryQueryHashes.has(hash)) {
+          this._recoveryQueryHashes.delete(hash);
+          const unknownAttrIds = new Set(
+            triples
+              .map((t) => t[1])
+              .filter((aid) => aid && !attrsStore.getAttr(aid)),
+          );
+          if (unknownAttrIds.size) {
+            this._log.error(
+              '[add-query-ok] recovery result references unknown attrs; ' +
+                'dropping incomplete result and refetching attrs',
+              { hash, unknownAttrIds: [...unknownAttrIds] },
+            );
+            delete this._dataForQueryCache[hash];
+            if (!this._recoveryAttrsRestartPending) {
+              this._recoveryAttrsRestartPending = true;
+              this._startSocket();
+            }
+            break;
+          }
+        }
         const store = s.createStore(
           attrsStore,
           triples,
@@ -1062,6 +1104,10 @@ export default class Reactor {
             this.querySubs.currentValue[hash]?.eventId ??
             this.queryOnceDfds[hash]?.[0]?.eventId ??
             uuid();
+          // The timed-out refresh never delivered possibly-new attrs, so
+          // the recovery result must pass the unknown-attr guard in
+          // add-query-ok. Cleared when that result is consumed.
+          this._recoveryQueryHashes.add(hash);
           this._trySendAuthed(eventId, { op: 'add-query', q });
         }
         return;

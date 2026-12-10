@@ -560,3 +560,151 @@ test('refresh timeout error re-sends add-query for live subs', async () => {
     sent.slice(sentAfterSubscribe).some((s) => s.msg.op === 'transact'),
   ).toBe(false);
 });
+
+test('recovery add-query-ok with unknown attr is dropped, attrs refetched, not cached as success', async () => {
+  const appId = uuid();
+  const reactor = new Reactor({ appId });
+  reactor._initStorage(IndexedDBStorage);
+  // Simulate stale client attrs: drop the users.handle attr (another client
+  // adds it server-side meanwhile; the timed-out refresh never delivers it).
+  const handleAttrId = '6a089759-2a2f-4898-9bb8-a7bc9f6f791a';
+  const staleAttrs = zenecaAttrs.filter((a: any) => a.id !== handleAttrId);
+  expect(staleAttrs.some((a: any) => a.id === handleAttrId)).toBe(false);
+  reactor._setAttrs(staleAttrs);
+  const q = { users: {} };
+
+  await waitForLoaded(reactor);
+
+  const sent: any[] = [];
+  reactor._trySendAuthed = (eventId: string, msg: any) => {
+    sent.push({ eventId, msg });
+  };
+  let socketRestarts = 0;
+  reactor._startSocket = () => {
+    socketRestarts += 1;
+  };
+
+  const cb = vi.fn();
+  reactor.subscribeQuery(q, cb);
+  const sentAfterSubscribe = sent.length;
+  cb.mockClear();
+
+  // A pending (never-confirmed) mutation must not be replayed by recovery.
+  reactor._updatePendingMutations((prev: any) => {
+    prev.set('pending-mut-1', {
+      op: 'transact',
+      'tx-steps': [],
+      'tx-id': 999,
+      confirmed: Date.now(),
+    });
+    return prev;
+  });
+
+  reactor._handleReceiveError({
+    op: 'error',
+    type: 'operation-timed-out',
+    'client-event-id': null,
+    message: 'operation timed out',
+    'original-event': { op: 'refresh', 'instaql-queries': [q] },
+  });
+  expect(reactor._recoveryQueryHashes.has(weakHash(q))).toBe(true);
+
+  // Recovery result references the attr this client does not know yet.
+  reactor._handleReceive(0, {
+    op: 'add-query-ok',
+    q,
+    'processed-tx-id': 0,
+    result: [
+      {
+        data: { 'datalog-result': { 'join-rows': [zenecaTriples] } },
+        'child-nodes': [],
+      },
+    ],
+  });
+  await reactor.querySubs.flush();
+
+  // Incomplete result must NOT be delivered/cached as success.
+  expect(cb).not.toHaveBeenCalled();
+  expect(reactor._dataForQueryCache[weakHash(q)]).toBeUndefined();
+  expect(reactor._recoveryQueryHashes.has(weakHash(q))).toBe(false);
+  // Exactly one socket restart: fresh init-ok refetches attrs and
+  // _flushPendingMessages re-adds live subs (no transact replay).
+  expect(socketRestarts).toBe(1);
+  expect(
+    sent.slice(sentAfterSubscribe).some((s) => s.msg.op === 'transact'),
+  ).toBe(false);
+
+  // Simulate fresh init-ok with current attrs; re-add completes with data.
+  // (Node test reactor has no _instantStream; stub the _setStatus sink.)
+  reactor._instantStream = { onConnectionStatusChange: () => {} };
+  reactor._syncTable = { flushPending: () => {} };
+  reactor._handleReceive(0, {
+    op: 'init-ok',
+    attrs: zenecaAttrs,
+    'session-id': 'sess-1',
+  });
+  expect(reactor._recoveryAttrsRestartPending).toBe(false);
+  reactor._handleReceive(0, {
+    op: 'add-query-ok',
+    q,
+    'processed-tx-id': 0,
+    result: [
+      {
+        data: { 'datalog-result': { 'join-rows': [zenecaTriples] } },
+        'child-nodes': [],
+      },
+    ],
+  });
+  await reactor.querySubs.flush();
+  expect(cb).toHaveBeenCalledWith(
+    expect.objectContaining({
+      data: expect.objectContaining({ users: expect.anything() }),
+    }),
+  );
+  expect(socketRestarts).toBe(1);
+});
+
+test('attrs-bearing add-query-ok applies attrs before decoding', async () => {
+  const appId = uuid();
+  const reactor = new Reactor({ appId });
+  reactor._initStorage(IndexedDBStorage);
+  const handleAttrId = '6a089759-2a2f-4898-9bb8-a7bc9f6f791a';
+  reactor._setAttrs(zenecaAttrs.filter((a: any) => a.id !== handleAttrId));
+  const q = { users: {} };
+
+  await waitForLoaded(reactor);
+
+  reactor._trySendAuthed = () => {};
+  const cb = vi.fn();
+  reactor.subscribeQuery(q, cb);
+  cb.mockClear();
+
+  reactor._handleReceiveError({
+    op: 'error',
+    type: 'operation-timed-out',
+    'client-event-id': null,
+    message: 'operation timed out',
+    'original-event': { op: 'refresh', 'instaql-queries': [q] },
+  });
+
+  // Preferred protocol: server includes attrs on the recovery response.
+  reactor._handleReceive(0, {
+    op: 'add-query-ok',
+    q,
+    attrs: zenecaAttrs,
+    'processed-tx-id': 0,
+    result: [
+      {
+        data: { 'datalog-result': { 'join-rows': [zenecaTriples] } },
+        'child-nodes': [],
+      },
+    ],
+  });
+  await reactor.querySubs.flush();
+  expect(reactor.ensureAttrs().getAttr(handleAttrId)).toBeTruthy();
+  expect(cb).toHaveBeenCalledWith(
+    expect.objectContaining({
+      data: expect.objectContaining({ users: expect.anything() }),
+    }),
+  );
+});
