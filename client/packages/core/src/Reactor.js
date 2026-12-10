@@ -1044,6 +1044,28 @@ export default class Reactor {
         this._syncTable.onStartSyncError(msg);
         return;
       }
+      case 'refresh': {
+        // A timed-out refresh means the server cancelled our queries
+        // (see tx-refresh in server reactive/query.clj). Any still-live
+        // subs among them were dropped server-side, so re-add them -
+        // the server replies add-query-ok (was dropped) or
+        // add-query-exists (still live). Queries that finished but were
+        // never sent are not repaired here; that needs a server fix.
+        const queries = msg['original-event']?.['instaql-queries'] ?? [];
+        for (const q of queries) {
+          const hash = weakHash(q);
+          if (!this._hasQueryListeners(hash)) continue;
+          // Reuse the stored eventId (as _flushPendingMessages does) so
+          // queryOnce error matching keep working; fall back to a fresh
+          // id if the sub entry has not loaded yet (legacy migration).
+          const eventId =
+            this.querySubs.currentValue[hash]?.eventId ??
+            this.queryOnceDfds[hash]?.[0]?.eventId ??
+            uuid();
+          this._trySendAuthed(eventId, { op: 'add-query', q });
+        }
+        return;
+      }
       case 'start-stream':
       case 'append-stream':
       case 'subscribe-stream':

@@ -1,6 +1,6 @@
 // https://www.npmjs.com/package/fake-indexeddb
 import 'fake-indexeddb/auto';
-import { test, expect } from 'vitest';
+import { test, expect, vi } from 'vitest';
 import { setTimeout as sleep } from 'timers/promises';
 
 import IndexedDBStorage from '../../src/IndexedDBStorage';
@@ -477,4 +477,86 @@ test('getLocalId always returns the same id', async () => {
   const id = await reactor2.getLocalId('id');
 
   expect(id).toStrictEqual([...ids][0]);
+});
+
+test('refresh timeout error re-sends add-query for live subs', async () => {
+  const appId = uuid();
+  const reactor = new Reactor({ appId });
+  reactor._initStorage(IndexedDBStorage);
+  reactor._setAttrs(zenecaAttrs);
+  const qA = { users: {} };
+  const qB = { posts: {} };
+
+  await waitForLoaded(reactor);
+
+  const sent: any[] = [];
+  reactor._trySendAuthed = (eventId: string, msg: any) => {
+    sent.push({ eventId, msg });
+  };
+
+  const cbA = vi.fn();
+  const cbB = vi.fn();
+  reactor.subscribeQuery(qA, cbA);
+  reactor.subscribeQuery(qB, cbB);
+  const sentAfterSubscribe = sent.length;
+  expect(sentAfterSubscribe).toBeGreaterThan(0);
+  const storedIdA = reactor.querySubs.currentValue[weakHash(qA)]?.eventId;
+  expect(storedIdA).toBeTruthy();
+
+  // Server cancelled a timed-out refresh: queries were dropped server-side,
+  // client gets a refresh error with client-event-id null.
+  reactor._handleReceiveError({
+    op: 'error',
+    type: 'operation-timed-out',
+    'client-event-id': null,
+    message: 'operation timed out',
+    'original-event': { op: 'refresh', 'instaql-queries': [qA, qB] },
+  });
+
+  const resentEntries = sent
+    .slice(sentAfterSubscribe)
+    .filter((s) => s.msg.op === 'add-query');
+  const resent = resentEntries.map((s) => s.msg.q);
+  expect(resent).toContainEqual(qA);
+  expect(resent).toContainEqual(qB);
+  // Stored eventId must be reused (not a fresh _startQuerySub id), or
+  // queryOnce error matching against this event would hang.
+  expect(resentEntries.find((s) => s.msg.q === qA)?.eventId).toBe(storedIdA);
+
+  // Server confirms the re-add; the live callback fires with fresh data.
+  reactor._handleReceive(0, {
+    op: 'add-query-ok',
+    q: qA,
+    'processed-tx-id': 0,
+    result: [
+      {
+        data: { 'datalog-result': { 'join-rows': [zenecaTriples] } },
+        'child-nodes': [],
+      },
+    ],
+  });
+  await reactor.querySubs.flush();
+  expect(cbA).toHaveBeenCalledWith(
+    expect.objectContaining({
+      data: expect.objectContaining({ users: expect.anything() }),
+    }),
+  );
+
+  // A query with no live listeners must not be re-added.
+  const qDead = { goals: {} };
+  const beforeDead = sent.length;
+  reactor._handleReceiveError({
+    op: 'error',
+    type: 'operation-timed-out',
+    'client-event-id': null,
+    message: 'operation timed out',
+    'original-event': { op: 'refresh', 'instaql-queries': [qDead] },
+  });
+  expect(sent.slice(beforeDead).some((s) => s.msg.op === 'add-query')).toBe(
+    false,
+  );
+  // No mutation traffic should be replayed by the refresh recovery.
+  expect(
+    sent.slice(sentAfterSubscribe).some((s) => s.msg.op === 'transact'),
+  ).toBe(false);
 });
