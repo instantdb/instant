@@ -454,16 +454,18 @@
      :flush-lsn-chan (a/chan (a/sliding-buffer 1))}))
 
 (defn stop [wal-opts]
-  (let [shutdown-future (future (wal/shutdown! wal-opts))]
-    (loop []
-      (when-not (realized? shutdown-future)
-        (wal/kick-wal (aurora/conn-pool :write))
-        (Thread/sleep 100)
-        (recur))))
-  (a/close! (:to wal-opts))
-  (a/close! (:close-signal-chan wal-opts))
-  (a/close! (:flush-lsn-chan wal-opts))
-  (a/close! (:worker-chan wal-opts)))
+  (try
+    (let [shutdown-future (future (wal/shutdown! wal-opts))]
+      (loop []
+        (when-not (realized? shutdown-future)
+          (wal/kick-wal (aurora/conn-pool :write))
+          (Thread/sleep 100)
+          (recur))))
+    (finally
+      (a/close! (:to wal-opts))
+      (a/close! (:close-signal-chan wal-opts))
+      (a/close! (:flush-lsn-chan wal-opts))
+      (a/close! (:worker-chan wal-opts)))))
 
 (def slot-type :aggregator)
 
@@ -506,82 +508,108 @@
         (a/go
           (loop [timeout-ch (a/timeout 0)]
             (when (= timeout-ch (second (a/alts! [shutdown-chan timeout-ch])))
-              (if (or (check-disabled)
-                      (fast-active-slot-check {:get-conn-config get-conn-config
-                                               :slot-type slot-type
-                                               :slot-suffix slot-suffix}))
-                (recur (a/timeout acquire-slot-interval-ms))
+              (let [action
+                    (try
+                      (if (or (check-disabled)
+                              (fast-active-slot-check {:get-conn-config get-conn-config
+                                                       :slot-type slot-type
+                                                       :slot-suffix slot-suffix}))
+                        :recur
 
-                (if-let [lsn (cms/get-start-lsn (aurora/conn-pool :read)
-                                                {:slot-name slot-name})]
-                  (let [{:keys [wal-chan worker-chan flush-lsn-chan close-signal-chan]}
-                        (create-wal-chans lsn skip-empty-updates)
+                        (if-let [lsn (cms/get-start-lsn (aurora/conn-pool :read)
+                                                        {:slot-name slot-name})]
+                          (let [{:keys [wal-chan worker-chan flush-lsn-chan close-signal-chan]}
+                                (create-wal-chans lsn skip-empty-updates)
 
-                        wal-opts (wal/make-wal-opts
-                                  {:wal-chan wal-chan
-                                   :worker-chan worker-chan
-                                   :close-signal-chan close-signal-chan
-                                   :flush-lsn-chan flush-lsn-chan
-                                   :get-conn-config get-conn-config
-                                   :slot-suffix slot-suffix
-                                   :slot-type slot-type
-                                   :lsn lsn
-                                   :slot-num slot-num})
-
-                        wal-started-promise (:started-promise wal-opts)
-                        signal-chan (a/chan)
-                        wal-worker (ua/fut-bg
-                                     (try
-                                       (wal/start-aggregator-worker wal-opts)
-                                       (finally
-                                         (deliver wal-started-promise :recur)
-                                         (a/close! close-signal-chan))))
-
-                        ;; Wait for the wal worker to potentially claim the slot
-                        _ (ua/vfuture
-                            (let [wal-start-result @wal-started-promise]
-                              (case wal-start-result
-                                :recur (a/put! signal-chan :recur)
-                                true (a/put! signal-chan :slot-claimed))))
-
-                        [next-v _next-ch] (a/alts! [signal-chan shutdown-chan])]
-
-                    (case next-v
-                      nil ;; shutdown
-                      (do (stop wal-opts)
-                          wal-worker)
-
-                      :recur ;; we didn't get the slot, wait and try again
-                      (recur (a/timeout acquire-slot-interval-ms))
-
-                      :slot-claimed ;; we got the slot, start the worker
-                      (let [{stop-worker :shutdown
-                             worker-exit-chan :completed-chan}
-                            (start-worker {:wal-chan worker-chan
+                                wal-opts (wal/make-wal-opts
+                                          {:wal-chan wal-chan
+                                           :worker-chan worker-chan
                                            :close-signal-chan close-signal-chan
                                            :flush-lsn-chan flush-lsn-chan
-                                           :slot-name (:slot-name wal-opts)
-                                           :process-id process-id
-                                           :start-lsn lsn
-                                           :sketch-flush-ms sketch-flush-ms
-                                           :sketch-flush-max-items sketch-flush-max-items
-                                           :on-error (fn [_t]
-                                                       (a/close! close-signal-chan))
-                                           :stop-lsn stop-lsn
-                                           :check-disabled check-disabled})
-                            [_exit-v exit-ch] (a/alts! [shutdown-chan close-signal-chan worker-exit-chan])]
-                        (tracer/with-span! {:name "aggregator/wait-for-worker-to-finish"
-                                            :attributes {:pid process-id
-                                                         :slot-name (:slot-name wal-opts)}}
-                          (stop wal-opts)
-                          (a/<! (stop-worker)))
-                        (when (= exit-ch close-signal-chan)
-                          (tracer/record-info! {:name "aggregator/retry"
-                                                :attributes {:wait-ms acquire-slot-interval-ms
-                                                             :attributes {:pid process-id
-                                                                          :slot-name (:slot-name wal-opts)}}})
-                          (recur (a/timeout acquire-slot-interval-ms))))))
-                  (recur (a/timeout acquire-slot-interval-ms))))))
+                                           :get-conn-config get-conn-config
+                                           :slot-suffix slot-suffix
+                                           :slot-type slot-type
+                                           :lsn lsn
+                                           :slot-num slot-num})
+
+                                wal-started-promise (:started-promise wal-opts)
+                                signal-chan (a/chan)
+                                wal-worker (ua/fut-bg
+                                             (try
+                                               (wal/start-aggregator-worker wal-opts)
+                                               (finally
+                                                 (deliver wal-started-promise :recur)
+                                                 (a/close! close-signal-chan))))
+
+                                ;; Wait for the wal worker to potentially claim the slot
+                                _ (ua/vfuture
+                                    (let [wal-start-result @wal-started-promise]
+                                      (case wal-start-result
+                                        :recur (a/put! signal-chan :recur)
+                                        true (a/put! signal-chan :slot-claimed))))
+
+                                [next-v _next-ch] (a/alts! [signal-chan shutdown-chan])]
+
+                            (case next-v
+                              nil ;; shutdown
+                              (do (try
+                                    (stop wal-opts)
+                                    (catch Throwable t
+                                      (tracer/record-exception-span! t {:name "aggregator/stop-error"
+                                                                        :attributes {:pid process-id
+                                                                                     :slot-name (:slot-name wal-opts)}})))
+                                  wal-worker)
+
+                              :recur ;; we didn't get the slot, wait and try again
+                              :recur
+
+                              :slot-claimed ;; we got the slot, start the worker
+                              (let [errored? (atom false)
+                                    {stop-worker :shutdown
+                                     worker-exit-chan :completed-chan}
+                                    (start-worker {:wal-chan worker-chan
+                                                   :close-signal-chan close-signal-chan
+                                                   :flush-lsn-chan flush-lsn-chan
+                                                   :slot-name (:slot-name wal-opts)
+                                                   :process-id process-id
+                                                   :start-lsn lsn
+                                                   :sketch-flush-ms sketch-flush-ms
+                                                   :sketch-flush-max-items sketch-flush-max-items
+                                                   :on-error (fn [_t]
+                                                               (reset! errored? true)
+                                                               (a/close! close-signal-chan))
+                                                   :stop-lsn stop-lsn
+                                                   :check-disabled check-disabled})
+                                    [_exit-v exit-ch] (a/alts! [shutdown-chan close-signal-chan worker-exit-chan]
+                                                               :priority true)]
+                                (tracer/with-span! {:name "aggregator/wait-for-worker-to-finish"
+                                                    :attributes {:pid process-id
+                                                                 :slot-name (:slot-name wal-opts)}}
+                                  (try
+                                    (stop wal-opts)
+                                    (catch Throwable t
+                                      (tracer/add-exception! t {:escaping? false})))
+                                  (try
+                                    (a/<! (stop-worker))
+                                    (catch Throwable t
+                                      (tracer/add-exception! t {:escaping? false}))))
+                                (when (and (not= exit-ch shutdown-chan)
+                                           (or (= exit-ch close-signal-chan)
+                                               @errored?))
+                                  (tracer/record-info! {:name "aggregator/retry"
+                                                        :attributes {:wait-ms acquire-slot-interval-ms
+                                                                     :pid process-id
+                                                                     :slot-name (:slot-name wal-opts)}})
+                                  :recur))))
+                          :recur))
+                      (catch Throwable t
+                        (tracer/record-exception-span! t {:name "aggregator/slot-listener-error"
+                                                          :attributes {:pid process-id
+                                                                       :slot-name slot-name}})
+                        :recur))]
+                (if (= action :recur)
+                  (recur (a/timeout acquire-slot-interval-ms))
+                  action))))
           (tracer/record-info! {:name "aggregator/slot-listener-exit"
                                 :attributes {:pid process-id
                                              :slot-name slot-name}}))]
