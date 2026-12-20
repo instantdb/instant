@@ -1,5 +1,6 @@
 (ns instant.reactive.aggregator-test
   (:require
+   [clojure.core.async :as a]
    [clojure.string :as string]
    [clojure.test :as test :refer [deftest is testing]]
    [instant.data.bootstrap :as bootstrap]
@@ -46,6 +47,131 @@
       (is (nil? (agg/fast-active-slot-check
                  {:get-conn-config (constantly {:host "transitioning"})
                   :slot-type agg/slot-type}))))))
+
+(deftest start-slot-listener-retry-test
+  (testing "retries when stop throws after worker error and still shuts down worker"
+    (let [attempts (atom 0)
+          stop-worker-calls (atom 0)]
+      (with-redefs [aurora/conn-pool (constantly :pool)
+                    cms/get-start-lsn (constantly :lsn)
+                    wal/make-wal-opts (fn [opts]
+                                        (assoc opts
+                                               :slot-name "aggregator_test"
+                                               :started-promise (promise)))
+                    wal/start-aggregator-worker (fn [{:keys [started-promise close-signal-chan]}]
+                                                  (deliver started-promise true)
+                                                  (a/<!! close-signal-chan))
+                    agg/stop (fn [{:keys [close-signal-chan]}]
+                               (a/close! close-signal-chan)
+                               (throw (ex-info "Unable to close" {})))
+                    agg/start-worker (fn [{:keys [on-error]}]
+                                       (let [attempt (swap! attempts inc)
+                                             completed (a/chan)]
+                                         (when (= attempt 1)
+                                           (on-error (OutOfMemoryError. "Java heap space"))
+                                           (a/close! completed))
+                                         {:shutdown (fn []
+                                                      (swap! stop-worker-calls inc)
+                                                      (let [ch (a/chan)]
+                                                        (a/close! ch)
+                                                        ch))
+                                          :completed-chan completed}))]
+        (let [{:keys [shutdown]} (agg/start-slot-listener
+                                  {:slot-suffix "test"
+                                   :acquire-slot-interval-ms 10
+                                   :sketch-flush-ms 10
+                                   :sketch-flush-max-items 10
+                                   :process-id "test-pid"
+                                   :skip-empty-updates false
+                                   :check-disabled (constantly false)
+                                   :get-conn-config (constantly {:host "primary"})
+                                   :slot-num 1})]
+          (try
+            (wait-for #(>= @attempts 2) 2000)
+            (is (>= @attempts 2))
+            (is (>= @stop-worker-calls 1))
+            (finally
+              (shutdown)))))))
+
+  (testing "retries after a transient exception in get-start-lsn"
+    (let [lsn-calls (atom 0)
+          worker-started (promise)]
+      (with-redefs [aurora/conn-pool (constantly :pool)
+                    cms/get-start-lsn (fn [_ _]
+                                        (if (= 1 (swap! lsn-calls inc))
+                                          (throw (ex-info "transient db error" {}))
+                                          :lsn))
+                    wal/make-wal-opts (fn [opts]
+                                        (assoc opts
+                                               :slot-name "aggregator_test"
+                                               :started-promise (promise)))
+                    wal/start-aggregator-worker (fn [{:keys [started-promise close-signal-chan]}]
+                                                  (deliver started-promise true)
+                                                  (a/<!! close-signal-chan))
+                    agg/stop (fn [{:keys [close-signal-chan]}]
+                               (a/close! close-signal-chan))
+                    agg/start-worker (fn [_]
+                                       (deliver worker-started true)
+                                       {:shutdown (fn []
+                                                    (let [ch (a/chan)]
+                                                      (a/close! ch)
+                                                      ch))
+                                        :completed-chan (a/chan)})]
+        (let [{:keys [shutdown]} (agg/start-slot-listener
+                                  {:slot-suffix "test"
+                                   :acquire-slot-interval-ms 10
+                                   :sketch-flush-ms 10
+                                   :sketch-flush-max-items 10
+                                   :process-id "test-pid"
+                                   :skip-empty-updates false
+                                   :check-disabled (constantly false)
+                                   :get-conn-config (constantly {:host "primary"})
+                                   :slot-num 1})]
+          (try
+            (is (true? (deref worker-started 2000 false)))
+            (is (>= @lsn-calls 2))
+            (finally
+              (shutdown)))))))
+
+  (testing "exits cleanly without retrying when worker completes normally"
+    (let [attempts (atom 0)]
+      (with-redefs [aurora/conn-pool (constantly :pool)
+                    cms/get-start-lsn (constantly :lsn)
+                    wal/make-wal-opts (fn [opts]
+                                        (assoc opts
+                                               :slot-name "aggregator_test"
+                                               :started-promise (promise)))
+                    wal/start-aggregator-worker (fn [{:keys [started-promise close-signal-chan]}]
+                                                  (deliver started-promise true)
+                                                  (a/<!! close-signal-chan))
+                    agg/stop (fn [{:keys [close-signal-chan]}]
+                               (a/close! close-signal-chan))
+                    agg/start-worker (fn [_]
+                                       (swap! attempts inc)
+                                       (let [completed (a/chan)]
+                                         (a/close! completed)
+                                         {:shutdown (fn []
+                                                      (let [ch (a/chan)]
+                                                        (a/close! ch)
+                                                        ch))
+                                          :completed-chan completed}))]
+        (let [{:keys [completed-chan shutdown]}
+              (agg/start-slot-listener
+               {:slot-suffix "test"
+                :acquire-slot-interval-ms 10
+                :sketch-flush-ms 10
+                :sketch-flush-max-items 10
+                :process-id "test-pid"
+                :skip-empty-updates false
+                :check-disabled (constantly false)
+                :get-conn-config (constantly {:host "primary"})
+                :slot-num 1})]
+          (try
+            (let [[_ ch] (a/alts!! [completed-chan (a/timeout 2000)])]
+              (is (= completed-chan ch)))
+            (is (= 1 @attempts))
+            (finally
+              (shutdown))))))))
 
 (defn copy-sql-for-app-ids
   "copy command that only copies the app we are interested in"
