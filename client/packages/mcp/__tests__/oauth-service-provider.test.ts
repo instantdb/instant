@@ -53,4 +53,5 @@ test('exchangeRefreshToken returns the remaining lifetime of the new token', asy
   const remaining = (updates[0].expiresAt - Date.now()) / 1000;
   expect(remaining).toBeGreaterThan(0);
   expect(Math.abs(tokens.expires_in! - remaining)).toBeLessThan(5);
+  expect(Number.isInteger(tokens.expires_in)).toBe(true);
 });
