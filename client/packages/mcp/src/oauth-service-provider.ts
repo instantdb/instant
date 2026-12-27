@@ -383,7 +383,7 @@ export class ServiceProvider implements OAuthServerProvider {
     return {
       access_token: mcpToken,
       token_type: 'bearer',
-      expires_in: Math.floor((Date.now() - expiresAt) / 1000),
+      expires_in: Math.floor((expiresAt - Date.now()) / 1000),
       refresh_token: refreshToken,
       scope: tokenEnt.scope,
     };
