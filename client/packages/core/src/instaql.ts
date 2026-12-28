@@ -5,6 +5,7 @@ import * as s from './store.ts';
 import { InstantDBAttr } from './attrTypes.ts';
 import { Cursor } from './queryTypes.ts';
 import { warningEnabled } from './warningToggle.ts';
+import { coerceToDate } from './utils/dates.ts';
 
 type Pat = [string | any, string, string | any, string | number];
 type Pats = Array<Pat>;
@@ -149,6 +150,11 @@ function makeLikeMatcher(caseSensitive: boolean, pattern: string) {
   };
 }
 
+// Null and unparseable dates become NaN, so no comparison matches them
+function filterableDate(x) {
+  return x == null ? NaN : comparableDate(x);
+}
+
 function parseValue(attr: InstantDBAttr, v: any) {
   if (
     typeof v !== 'object' ||
@@ -161,11 +167,12 @@ function parseValue(attr: InstantDBAttr, v: any) {
   const isDate = attr['checked-data-type'] === 'date';
 
   if (v.hasOwnProperty('$gt')) {
+    const t = isDate ? filterableDate(v.$gt) : null;
     return {
       $comparator: true,
       $op: isDate
         ? function gtDate(triple) {
-            return new Date(triple[2]) > new Date(v.$gt);
+            return filterableDate(triple[2]) > t;
           }
         : function gt(triple) {
             return triple[2] > v.$gt;
@@ -173,11 +180,12 @@ function parseValue(attr: InstantDBAttr, v: any) {
     };
   }
   if (v.hasOwnProperty('$gte')) {
+    const t = isDate ? filterableDate(v.$gte) : null;
     return {
       $comparator: true,
       $op: isDate
         ? function gteDate(triple) {
-            return new Date(triple[2]) >= new Date(v.$gte);
+            return filterableDate(triple[2]) >= t;
           }
         : function gte(triple) {
             return triple[2] >= v.$gte;
@@ -186,11 +194,12 @@ function parseValue(attr: InstantDBAttr, v: any) {
   }
 
   if (v.hasOwnProperty('$lt')) {
+    const t = isDate ? filterableDate(v.$lt) : null;
     return {
       $comparator: true,
       $op: isDate
         ? function ltDate(triple) {
-            return new Date(triple[2]) < new Date(v.$lt);
+            return filterableDate(triple[2]) < t;
           }
         : function lt(triple) {
             return triple[2] < v.$lt;
@@ -198,11 +207,12 @@ function parseValue(attr: InstantDBAttr, v: any) {
     };
   }
   if (v.hasOwnProperty('$lte')) {
+    const t = isDate ? filterableDate(v.$lte) : null;
     return {
       $comparator: true,
       $op: isDate
         ? function lteDate(triple) {
-            return new Date(triple[2]) <= new Date(v.$lte);
+            return filterableDate(triple[2]) <= t;
           }
         : function lte(triple) {
             return triple[2] <= v.$lte;
@@ -620,11 +630,22 @@ function compareOrderTriples(
   return compareOrder(id_a, v_a, id_b, v_b, dataType);
 }
 
+const isoDateTimeRe =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/;
+
 function comparableDate(x) {
   if (x == null) {
     return x;
   }
-  return new Date(x).getTime();
+  // Fast path: coerceToDate parses these the same way, but much slower
+  if (typeof x === 'string' && isoDateTimeRe.test(x)) {
+    return new Date(x).getTime();
+  }
+  try {
+    return coerceToDate(x)!.getTime();
+  } catch (e) {
+    return NaN;
+  }
 }
 
 function compareToCursor(cursor, orderAttr, idVec) {
