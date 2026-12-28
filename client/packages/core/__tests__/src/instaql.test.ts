@@ -1386,3 +1386,76 @@ test('fields', () => {
     ],
   });
 });
+
+function storeWithDates(dates: any[]) {
+  const schema = i.schema({
+    entities: {
+      tests: i.entity({
+        field: i.number(),
+        date: i.date().indexed(),
+      }),
+    },
+  });
+
+  return transact(
+    store,
+    zenecaAttrsStore,
+    instaml.transform(
+      { attrsStore: zenecaAttrsStore, schema },
+      dates.map((date, idx) =>
+        tx.tests[randomUUID()].update({ field: idx, date }),
+      ),
+    ),
+  );
+}
+
+test('date filters parse values like the server', () => {
+  const ctx = storeWithDates([
+    '2025-01-01T00:00:00Z',
+    '2025-01-02T08:00:00Z',
+    '2025-01-03T00:00:00Z',
+    null,
+  ]);
+
+  const run = (op: string, value: any) =>
+    query(ctx, {
+      tests: { $: { where: { date: { [op]: value } } } },
+    })
+      .data.tests.map((x) => x.field)
+      .sort();
+
+  const equivalents = [
+    ['2025-01-02T08:00:00Z', '2025-01-02T00:00:00-08'],
+    ['2025-01-02T08:00:00Z', '2025-01-02T00:00:00PST'],
+    ['2025-01-02T08:00:00Z', '2025-01-02 08:00:00'],
+  ];
+
+  for (const op of ['$gt', '$gte', '$lt', '$lte']) {
+    for (const [iso, other] of equivalents) {
+      expect(run(op, other), `${op} ${other}`).toEqual(run(op, iso));
+    }
+  }
+
+  expect(run('$gt', '2025-01-02 08:00:00')).toEqual([2]);
+  expect(run('$gte', '2025-01-02T00:00:00-08')).toEqual([1, 2]);
+  expect(run('$lt', '2025-01-02T00:00:00PST')).toEqual([0]);
+  expect(run('$lte', '2025-01-02T00:00:00-08')).toEqual([0, 1]);
+
+  expect(run('$gt', 'not a date')).toEqual([]);
+  expect(run('$lt', 'not a date')).toEqual([]);
+});
+
+test('ordering by string dates uses the instant', () => {
+  const ctx = storeWithDates([
+    '2025-01-02T00:00:00-08', // 08:00Z
+    '2025-01-02 07:00:00', // 07:00Z
+    '2025-01-02T09:00:00PST', // 17:00Z
+    '2025-01-02T09:00:00Z',
+  ]);
+
+  const res = query(ctx, {
+    tests: { $: { order: { date: 'asc' } } },
+  }).data.tests.map((x) => x.field);
+
+  expect(res).toEqual([1, 0, 3, 2]);
+});
