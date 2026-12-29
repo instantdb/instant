@@ -145,3 +145,16 @@ def test_webhooks_validate_uses_sync_jwks_fetch(mock_transport):
             received_at=1778610366,
         )
     assert str(captured[0].url) == f"{_CUSTOM_URI}/.well-known/webhooks/jwks.json"
+
+
+# ---------- storage ----------
+
+
+def test_upload_file_sends_non_ascii_path_as_latin1(mock_transport):
+    transport, captured = mock_transport(
+        lambda r: httpx.Response(200, json={"data": {"path": "x"}})
+    )
+    with Instant(app_id="app", admin_token="abc", _transport=transport) as db:
+        db.storage.upload_file("photos/café.png", b"x")
+
+    assert dict(captured[0].headers.raw)[b"path"] == b"photos/caf\xe9.png"
