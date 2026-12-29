@@ -112,11 +112,12 @@ class _HTTP:
         extra_headers: dict[str, str],
         params: dict[str, Any] | None = None,
     ) -> Any:
-        headers = self._headers()
+        headers = httpx.Headers(self._headers())
         # Drop the default JSON content-type; a binary upload supplies its own
         # via extra_headers, or omits it so the server infers from the path.
         headers.pop("content-type", None)
-        headers.update(extra_headers)
+        # The server decodes header bytes as Latin-1; httpx defaults to ASCII.
+        headers.update(httpx.Headers(extra_headers, encoding="latin-1"))
         response = self._client.request(
             "PUT", path, params=params, content=content, headers=headers
         )

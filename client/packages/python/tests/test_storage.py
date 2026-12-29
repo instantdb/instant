@@ -195,3 +195,28 @@ async def test_upload_file_omits_content_type_when_not_provided(mock_transport):
         await db.storage.upload_file("photos/demo.png", b"x")
 
     assert "content-type" not in captured[0].headers
+
+
+async def test_upload_file_sends_non_ascii_headers_as_latin1(mock_transport):
+    transport, captured = mock_transport(
+        lambda r: httpx.Response(200, json={"data": {"path": "x"}})
+    )
+    async with AsyncInstant(app_id="app", admin_token="abc", _transport=transport) as db:
+        await db.storage.upload_file(
+            "photos/café.png", b"x", content_disposition='inline; filename="café.png"'
+        )
+
+    raw = dict(captured[0].headers.raw)
+    assert raw[b"path"] == b"photos/caf\xe9.png"
+    assert raw[b"content-disposition"] == b'inline; filename="caf\xe9.png"'
+
+
+async def test_upload_file_rejects_path_outside_latin1(mock_transport):
+    transport, captured = mock_transport(
+        lambda r: httpx.Response(200, json={"data": {"path": "x"}})
+    )
+    async with AsyncInstant(app_id="app", admin_token="abc", _transport=transport) as db:
+        with pytest.raises(UnicodeEncodeError):
+            await db.storage.upload_file("photos/東京.png", b"x")
+
+    assert captured == []
